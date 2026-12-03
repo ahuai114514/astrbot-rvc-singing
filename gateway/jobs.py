@@ -60,7 +60,7 @@ def cache_key(
     if pitch is None:
         values.extend(["auto-pitch-v1", pitch_range_hz])
     if pitch != 0:
-        values.append("transpose-stems-v1")
+        values.append("transpose-stems-v2")
     return hashlib.sha256(json.dumps(values).encode()).hexdigest()[:32]
 
 

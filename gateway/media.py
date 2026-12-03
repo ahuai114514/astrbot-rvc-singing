@@ -577,11 +577,17 @@ async def combine_vocals(lead: Path, backing: Path, target: Path):
 async def transpose_stem(source: Path, semitones: int) -> Path:
     if not semitones:
         return source
-    target = source.with_name(f"{source.stem}-pitch{semitones:+d}.flac")
+    target = source.with_name(f"{source.stem}-pitch{semitones:+d}-aligned.flac")
     if not target.is_file():
         ratio = 2 ** (semitones / 12)
+        duration = float(await command(
+            "ffprobe", "-v", "error", "-show_entries", "format=duration",
+            "-of", "default=noprint_wrappers=1:nokey=1", str(source),
+        ))
+        # Rubber Band can drop a short section at the end of the track.
+        filters = f"rubberband=pitch={ratio}:channels=together,apad,atrim=duration={duration:.6f}"
         await _separation_audio(
-            source, target, f"rubberband=pitch={ratio}:channels=together", "flac",
+            source, target, filters, "flac",
         )
     return target
 

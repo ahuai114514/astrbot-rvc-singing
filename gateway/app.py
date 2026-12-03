@@ -46,7 +46,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/health")
     async def health():
         return {
-            "status": "ok", "backend": f"runninghub-{settings.conversion_backend}", "version": "1.6.0",
+            "status": "ok", "backend": f"runninghub-{settings.conversion_backend}", "version": "1.6.1",
             "separator": "melband-roformer-fp32", "harmony": bool(settings.harmony_workflow_id),
             **({"auto_f0_adjust": False} if settings.conversion_backend == "seedvc"
                else {"index_rate": settings.index_rate}),

@@ -6,6 +6,7 @@ import hashlib
 import re
 import uuid
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -15,14 +16,41 @@ import pytest
 SOURCE = Path(__file__).parents[1] / "astrbot_plugin_rvc_singing" / "main.py"
 
 
+class Reply(SimpleNamespace):
+    pass
+
+
+class Plain(SimpleNamespace):
+    pass
+
+
+class Record(SimpleNamespace):
+    pass
+
+
+class Video(SimpleNamespace):
+    pass
+
+
+class File(SimpleNamespace):
+    pass
+
+
 def plugin(now, selections):
     tree = ast.parse(SOURCE.read_text(encoding="utf-8"))
-    cls = next(n for n in tree.body if isinstance(n, ast.ClassDef))
+    cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "RVCSinging")
+    quote_filter = next(
+        n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "QuotedSongCommand"
+    )
     methods = []
     for node in cls.body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in {
             "owner",
             "argument",
+            "sing",
+            "sing_quoted",
+            "replied_song",
+            "resolve_reply_media",
             "select",
             "select_number",
             "confirm_song_tool",
@@ -46,11 +74,17 @@ def plugin(now, selections):
         for node in tree.body
         if isinstance(node, ast.Assign)
         and any(
-            isinstance(target, ast.Name) and target.id in {"SELECTION_TTL", "VERSION_TTL"}
+                isinstance(target, ast.Name)
+                and target.id in {
+                    "HELP", "SELECTION_TTL", "VERSION_TTL", "MAX_MEDIA_BYTES",
+                    "AUDIO_SUFFIXES", "VIDEO_SUFFIXES",
+                }
             for target in node.targets
         )
     ]
-    module = ast.fix_missing_locations(ast.Module(body=[*constants, cls], type_ignores=[]))
+    module = ast.fix_missing_locations(
+        ast.Module(body=[*constants, quote_filter, cls], type_ignores=[])
+    )
     scope = {
         "re": re,
         "asyncio": asyncio,
@@ -58,6 +92,15 @@ def plugin(now, selections):
         "httpx": httpx,
         "uuid": uuid,
         "AstrMessageEvent": object,
+        "AstrBotConfig": dict,
+        "filter": SimpleNamespace(CustomFilter=object),
+        "Path": Path,
+        "TemporaryDirectory": TemporaryDirectory,
+        "File": File,
+        "Plain": Plain,
+        "Reply": Reply,
+        "Record": Record,
+        "Video": Video,
         "MessageType": SimpleNamespace(
             GROUP_MESSAGE=SimpleNamespace(value="GroupMessage"),
             FRIEND_MESSAGE=SimpleNamespace(value="FriendMessage"),
@@ -66,6 +109,7 @@ def plugin(now, selections):
     }
     exec(compile(module, str(SOURCE), "exec"), scope)
     obj = scope[cls.name]()
+    obj.quote_filter = scope[quote_filter.name]()
     obj.state = {"selections": selections, "last": {}}
     obj.accept = AsyncMock(return_value="accepted")
     obj.send_audio = AsyncMock()
@@ -99,6 +143,69 @@ def collect(handler, event):
         return [result async for result in handler(event)]
 
     return asyncio.run(run())
+
+
+@pytest.mark.parametrize(("component", "title"), [(Record, "语音翻唱"), (Video, "视频翻唱")])
+@pytest.mark.parametrize("mention", [False, True])
+def test_reply_dot_song_selects_quoted_media(tmp_path, component, title, mention):
+    media = tmp_path / "source"
+    media.write_bytes(b"test media")
+    convert = AsyncMock(return_value=str(media))
+    event = Event("@用户(123) /点歌" if mention else "点歌")
+    event.is_at_or_wake_command = not mention
+    event.get_messages = lambda: [
+        Reply(id="original", chain=[component(convert_to_file_path=convert)]),
+        Plain(text="/点歌"),
+    ]
+    obj = plugin(120, {})
+    obj.defaults = lambda: {"start": 60, "pitch": None, "kind": "mixed"}
+    assert obj.quote_filter.filter(event, {}) == mention
+    assert collect(obj.sing_quoted if mention else obj.sing, event) == ["accepted"]
+    obj.accept.assert_awaited_once_with(
+        event, "original", {"start": 0, "pitch": None, "kind": "mixed"}, title, media_path=media
+    )
+    assert event.stopped
+
+
+@pytest.mark.parametrize(
+    ("filename", "title"),
+    [("clip.MP4", "视频翻唱"), ("voice.wav", "语音翻唱"), ("readme.pdf", None)],
+)
+def test_dot_song_streams_quoted_qq_attachments(filename, title):
+    async def run():
+        url = "https://files.example/qq-attachment"
+        download = AsyncMock(return_value=url)
+        transport = httpx.MockTransport(
+            lambda request: httpx.Response(200, content=b"attachment")
+        )
+        event = Event("@用户(123) .点歌")
+        event.is_at_or_wake_command = False
+        event.get_messages = lambda: [
+            Reply(id="attachment", chain=[File(name=filename, get_file=download)]),
+            Plain(text=".点歌"),
+        ]
+        obj = plugin(120, {})
+        obj.defaults = lambda: {"start": 0, "pitch": None, "kind": "mixed"}
+        assert obj.quote_filter.filter(event, {"wake_prefix": ["."]})
+
+        async def accept(event, source, options, label, *, media_path):
+            assert source == "attachment"
+            assert label == title
+            assert media_path.read_bytes() == b"attachment"
+            return media_path
+
+        obj.accept.side_effect = accept
+        async with httpx.AsyncClient(transport=transport) as obj.client:
+            result, = [item async for item in obj.sing_quoted(event)]
+        if title is None:
+            assert "请回复" in result
+            download.assert_not_called()
+            obj.accept.assert_not_called()
+        else:
+            download.assert_awaited_once_with(allow_return_url=True)
+            assert result.name == "attachment" and not result.exists()
+
+    asyncio.run(run())
 
 
 def test_same_sender_can_queue_multiple_jobs_and_check_progress():
@@ -294,7 +401,7 @@ def test_regex_only_matches_bare_ascii_numbers():
     cls = next(
         n
         for n in ast.parse(SOURCE.read_text(encoding="utf-8")).body
-        if isinstance(n, ast.ClassDef)
+        if isinstance(n, ast.ClassDef) and n.name == "RVCSinging"
     )
     method = next(n for n in cls.body if getattr(n, "name", "") == "select_number")
     expression = ast.literal_eval(method.decorator_list[0].args[0])

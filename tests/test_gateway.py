@@ -129,6 +129,36 @@ def test_api_auth_input_and_audio_paths(tmp_path, monkeypatch):
         assert client.get("/v1/jobs/not-a-job", headers=auth).status_code == 404
 
 
+def test_media_uploads_are_queued_once_and_kept_for_processing(tmp_path, monkeypatch):
+    async def no_worker(self):
+        pass
+
+    monkeypatch.setattr(Jobs, "start", no_worker)
+    monkeypatch.setattr("gateway.app.MAX_MEDIA_BYTES", 16)
+    app = create_app(settings(tmp_path))
+    with TestClient(app) as client:
+        path = "/v1/media-jobs"
+        assert client.post(path, params={"request_id": "one"}, content=b"audio").status_code == 401
+        auth = {"Authorization": "Bearer " + "x" * 32}
+        assert client.post(path, params={"request_id": "one"}, headers=auth).status_code == 400
+        assert client.post(
+            path, params={"request_id": "one"}, headers=auth, content=b"a" * 17
+        ).status_code == 413
+        job = client.post(
+            path, params={"request_id": "one", "title": "视频翻唱"}, headers=auth, content=b"audio"
+        ).json()
+        assert job["title"] == "视频翻唱"
+        assert job["start"] == 0 and job["pitch"] is None
+        assert not job["reused"]
+        for request_id in ("one", "two"):
+            replay = client.post(
+                path, params={"request_id": request_id}, headers=auth, content=b"audio"
+            ).json()
+            assert replay["reused"] and replay["id"] == job["id"]
+        assert (tmp_path / "audio" / job["id"] / "source.upload").read_bytes() == b"audio"
+        assert not list(tmp_path.glob("upload-*.part"))
+
+
 def test_cloud_paid_submission_protocol(tmp_path):
     async def scenario():
         cloud = Cloud(settings(tmp_path))
@@ -574,7 +604,7 @@ def test_cache_keeps_fifty_newest_results_and_seven_days(tmp_path):
 def test_search_result_includes_link_without_loading_astrbot(tmp_path):
     path = Path(__file__).parents[1] / "astrbot_plugin_rvc_singing" / "main.py"
     tree = ast.parse(path.read_text(encoding="utf-8"))
-    cls = next(n for n in tree.body if isinstance(n, ast.ClassDef))
+    cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "RVCSinging")
     search = next(
         n
         for n in cls.body

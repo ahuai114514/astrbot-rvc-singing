@@ -4,14 +4,17 @@ import asyncio
 import hashlib
 import json
 import re
+import shutil
 import time
 import uuid
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 import httpx
 from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, MessageChain, filter
-from astrbot.api.message_components import File, Plain, Record
+from astrbot.api.message_components import File, Plain, Record, Reply, Video
 from astrbot.api.star import Context, Star, StarTools, register
 from astrbot.core.config.astrbot_config import AstrBotConfig
 from astrbot.core.platform.message_type import MessageType
@@ -20,6 +23,7 @@ HELP = (
     "角色唱歌\n"
     "/点歌 歌名：搜索后120秒内回复序号选歌，回复0退出\n"
     "/点歌 B站链接：直接生成，默认带伴奏\n"
+    "回复语音、视频或音视频文件后发送点歌指令\n"
     "默认从头唱，满60秒后寻找静音句尾，最长300秒\n"
     "默认按角色音域选调，末尾可加 升调2、降调2 或 升调0 手动指定\n"
     "也可在末尾加 纯人声 或 从60秒\n"
@@ -32,6 +36,21 @@ HELP = (
 OPTIONS = re.compile(r"(?:从\s*(\d+)\s*秒|(升调|降调)\s*(\d+)|纯人声|带伴奏)\s*$")
 SELECTION_TTL = 120
 VERSION_TTL = 600
+MAX_MEDIA_BYTES = 100 * 1024 * 1024
+AUDIO_SUFFIXES = {".wav", ".mp3", ".m4a", ".aac", ".flac", ".ogg", ".oga", ".opus", ".amr"}
+VIDEO_SUFFIXES = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v", ".3gp", ".ts"}
+
+
+class QuotedSongCommand(filter.CustomFilter):
+    def filter(self, event: AstrMessageEvent, cfg: AstrBotConfig) -> bool:
+        # QQ can prepend an @ mention to message_str when quoting another user.
+        if event.is_at_or_wake_command and event.message_str.strip() == "点歌":
+            return False
+        parts = event.get_messages()
+        text = "".join(part.text for part in parts if isinstance(part, Plain)).strip()
+        return any(isinstance(part, Reply) for part in parts) and (
+            text == "/点歌" or any(text == f"{prefix}点歌" for prefix in cfg.get("wake_prefix", ()))
+        )
 
 
 def parse_request(text: str, defaults: dict) -> tuple[str, dict]:
@@ -55,7 +74,7 @@ def parse_request(text: str, defaults: dict) -> tuple[str, dict]:
     return text, options
 
 
-@register("astrbot_plugin_rvc_singing", "ahuai", "角色音色翻唱，支持B站点歌", "1.3.1")
+@register("astrbot_plugin_rvc_singing", "ahuai", "角色音色翻唱，支持B站和音视频文件", "1.4.1")
 class RVCSinging(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
         super().__init__(context)
@@ -64,6 +83,8 @@ class RVCSinging(Star):
         self.state_path = self.data / "state.json"
         self.audio_dir = self.data / "audio"
         self.audio_dir.mkdir(parents=True, exist_ok=True)
+        self.upload_dir = self.data / "uploads"
+        self.upload_dir.mkdir(exist_ok=True)
         self.state = {"pending": {}, "last": {}, "selections": {}}
         if self.state_path.is_file():
             self.state.update(json.loads(self.state_path.read_text(encoding="utf-8")))
@@ -78,6 +99,10 @@ class RVCSinging(Star):
         self.lock = asyncio.Lock()
 
     async def initialize(self):
+        for path in self.upload_dir.glob("*.media"):
+            pending = self.state["pending"].get(path.stem)
+            if not pending or not pending.get("upload") or pending.get("job_id"):
+                path.unlink(missing_ok=True)
         for request_id, pending in self.state["pending"].items():
             self.tasks[request_id] = asyncio.create_task(self.track(pending))
         self.cleanup_audio()
@@ -184,7 +209,13 @@ class RVCSinging(Star):
         )
 
     async def accept(
-        self, event: AstrMessageEvent, source: str, options: dict, title: str = ""
+        self,
+        event: AstrMessageEvent,
+        source: str,
+        options: dict,
+        title: str = "",
+        *,
+        media_path: Path | None = None,
     ) -> str:
         async with self.lock:
             owner = self.owner(event)
@@ -206,6 +237,15 @@ class RVCSinging(Star):
                 "request_id": request_id,
                 "created": now,
             }
+            staged = None
+            if media_path is not None:
+                staged = self.upload_dir / f"{request_id}.media"
+                try:
+                    shutil.copyfile(media_path, staged)
+                except OSError:
+                    staged.unlink(missing_ok=True)
+                    raise
+                pending["upload"] = True
             self.state["pending"][request_id] = pending
             self.persist()
             try:
@@ -216,6 +256,8 @@ class RVCSinging(Star):
             except Exception:
                 self.state["pending"].pop(request_id, None)
                 self.persist()
+                if staged is not None:
+                    staged.unlink(missing_ok=True)
                 raise
             pending["job_id"] = job["id"]
             self.persist()
@@ -228,6 +270,20 @@ class RVCSinging(Star):
 
     async def submit(self, pending: dict):
         options = pending["options"]
+        if pending.get("upload"):
+            params = {"request_id": pending["request_id"], "title": pending["title"]}
+            if options["pitch"] is not None:
+                params["pitch"] = options["pitch"]
+            path = self.upload_dir / f"{pending['request_id']}.media"
+
+            async def body():
+                with path.open("rb") as media:
+                    while chunk := media.read(256 * 1024):
+                        yield chunk
+
+            return await self.request(
+                "POST", "/v1/media-jobs", params=params, content=body(), timeout=120
+            )
         return await self.request(
             "POST",
             "/v1/jobs",
@@ -260,6 +316,8 @@ class RVCSinging(Star):
                     continue
                 pending["job_id"] = job["id"]
                 self.persist()
+            if pending.get("upload"):
+                (self.upload_dir / f"{request_id}.media").unlink(missing_ok=True)
             while True:
                 try:
                     job = await self.request("GET", f"/v1/jobs/{pending['job_id']}")
@@ -296,6 +354,8 @@ class RVCSinging(Star):
             if not asyncio.current_task().cancelling():
                 self.state["pending"].pop(request_id, None)
                 self.persist()
+                if pending.get("upload"):
+                    (self.upload_dir / f"{request_id}.media").unlink(missing_ok=True)
             self.tasks.pop(request_id, None)
 
     @staticmethod
@@ -304,12 +364,77 @@ class RVCSinging(Star):
             rf"^/?{re.escape(name)}\s*", "", event.message_str.strip(), count=1
         )
 
+    async def resolve_reply_media(self, media: Record | Video | File, target: Path) -> Path:
+        if not isinstance(media, File):
+            return Path(await media.convert_to_file_path())
+        location = await media.get_file(allow_return_url=True)
+        if not location:
+            raise FileNotFoundError
+        if not location.startswith(("http://", "https://")):
+            return Path(location)
+        async with self.client.stream(
+            "GET", location, follow_redirects=True, timeout=120
+        ) as response:
+            response.raise_for_status()
+            size = 0
+            with target.open("wb") as output:
+                async for chunk in response.aiter_bytes(256 * 1024):
+                    size += len(chunk)
+                    if size > MAX_MEDIA_BYTES:
+                        raise ValueError("音视频文件不能超过 100 MiB。")
+                    output.write(chunk)
+        return target
+
+    async def replied_song(self, event: AstrMessageEvent) -> str:
+        reply = next((part for part in event.get_messages() if isinstance(part, Reply)), None)
+        if reply is None:
+            return HELP
+        event.stop_event()
+        media = next(
+            (
+                part
+                for part in (reply.chain or ())
+                if isinstance(part, (Record, Video))
+                or (
+                    isinstance(part, File)
+                    and Path(part.name or "").suffix.lower() in AUDIO_SUFFIXES | VIDEO_SUFFIXES
+                )
+            ),
+            None,
+        )
+        if media is None:
+            return "请回复一条语音、视频或音视频文件，再发送点歌指令。"
+        title = "语音翻唱" if isinstance(media, Record) else "视频翻唱"
+        if isinstance(media, File) and Path(media.name or "").suffix.lower() in AUDIO_SUFFIXES:
+            title = "语音翻唱"
+        options = {**self.defaults(), "start": 0}
+        with TemporaryDirectory() as directory:
+            try:
+                path = await self.resolve_reply_media(media, Path(directory) / "attachment")
+                size = path.stat().st_size
+            except ValueError:
+                raise
+            except Exception:
+                raise ValueError("无法读取被回复的音视频，请重新发送后再试。") from None
+            if not path.is_file() or not 0 < size <= MAX_MEDIA_BYTES:
+                raise ValueError("音视频文件必须非空，且不超过 100 MiB。")
+            return await self.accept(event, str(reply.id), options, title, media_path=path)
+
+    @filter.custom_filter(QuotedSongCommand, False)
+    async def sing_quoted(self, event: AstrMessageEvent):
+        try:
+            yield event.plain_result(await self.replied_song(event))
+        except Exception as error:
+            yield event.plain_result(self.describe(error))
+
     @filter.command("点歌")
     async def sing(self, event: AstrMessageEvent):
         try:
-            source, options = parse_request(
-                self.argument(event, "点歌"), self.defaults()
-            )
+            argument = self.argument(event, "点歌")
+            if not argument:
+                yield event.plain_result(await self.replied_song(event))
+                return
+            source, options = parse_request(argument, self.defaults())
             if not source:
                 yield event.plain_result(HELP)
                 return

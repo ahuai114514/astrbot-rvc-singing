@@ -17,6 +17,7 @@ from .media import (
     combine_vocals,
     detect_pitch_shift,
     encode_vocals,
+    extract_audio,
     mix,
     prepare_separation,
     restore_harmony,
@@ -30,6 +31,7 @@ ACTIVE = {"queued", "running"}
 STAGES = {
     "queued": "排队中",
     "download": "下载歌曲",
+    "extract": "提取音轨",
     "separation": "分离人声",
     "harmony": "分离主唱与和声",
     "pitch": "分析主唱音域",
@@ -103,7 +105,15 @@ class Jobs:
         self.db.commit()
 
     def create(
-        self, url: str, start: int, duration: int, pitch: int | None, request_id: str
+        self,
+        url: str,
+        start: int,
+        duration: int,
+        pitch: int | None,
+        request_id: str,
+        *,
+        upload: Path | None = None,
+        title: str = "",
     ) -> tuple[dict, bool]:
         self.cleanup()
         row = self.db.execute(
@@ -148,7 +158,7 @@ class Jobs:
             "pitch": pitch,
             "status": "queued",
             "stage": "queued",
-            "title": "",
+            "title": title,
             "created": time.time(),
             "cloud": {},
             "separation_workflow": self.settings.separation_workflow_id,
@@ -161,9 +171,21 @@ class Jobs:
         }
         if pitch is None:
             job["pitch_range_hz"] = self.settings.pitch_range_hz
-        self.save(job)
-        self.db.execute("INSERT INTO requests VALUES (?,?)", (request_id, job["id"]))
-        self.db.commit()
+        directory = self.directory(job)
+        if upload is not None:
+            job["uploaded"] = True
+            directory.mkdir()
+        try:
+            if upload is not None:
+                upload.replace(directory / "source.upload")
+            with self.db:
+                self.db.execute("INSERT INTO requests VALUES (?,?)", (request_id, job["id"]))
+                self.save(job)
+        except Exception:
+            if upload is not None:
+                (directory / "source.upload").unlink(missing_ok=True)
+                directory.rmdir()
+            raise
         self.wakeup.set()
         return job, False
 
@@ -218,6 +240,8 @@ class Jobs:
         self.db.commit()
 
     async def start(self):
+        for path in self.settings.data_dir.glob("upload-*.part"):
+            path.unlink(missing_ok=True)
         self.cleanup()
         for job in self.all():
             if job["status"] not in ACTIVE:
@@ -291,14 +315,21 @@ class Jobs:
         directory.mkdir(exist_ok=True)
         clip = directory / "clip.mp3"
         if not clip.is_file():
-            job["stage"] = "download"
+            job["stage"] = "extract" if job.get("uploaded") else "download"
             self.save(job)
-            source, title = await self.bili.download(job["url"], directory)
-            job["title"] = title
-            self.save(job)
+            if job.get("uploaded"):
+                source = directory / "source.flac"
+                await extract_audio(directory / "source.upload", source)
+            else:
+                source, title = await self.bili.download(job["url"], directory)
+                job["title"] = title
+                self.save(job)
             actual_start, actual_duration = await trim(source, clip, job["start"])
             job.update(actual_start=actual_start, actual_duration=actual_duration)
             self.save(job)
+        if job.get("uploaded"):
+            (directory / "source.upload").unlink(missing_ok=True)
+            (directory / "source.flac").unlink(missing_ok=True)
         separation_input = clip
         if job.get("separation_workflow"):
             separation_input = directory / "separation-input.wav"
@@ -443,4 +474,8 @@ class Jobs:
                 logger.warning("job %s failed: %s", pending["id"], type(error).__name__)
                 pending.update(status="failed", error=message)
                 self.save(pending)
-                (self.directory(pending) / "cookies.txt").unlink(missing_ok=True)
+                directory = self.directory(pending)
+                (directory / "cookies.txt").unlink(missing_ok=True)
+                if pending.get("uploaded"):
+                    (directory / "source.upload").unlink(missing_ok=True)
+                    (directory / "source.flac").unlink(missing_ok=True)

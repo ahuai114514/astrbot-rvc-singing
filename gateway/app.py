@@ -1,16 +1,21 @@
 from __future__ import annotations
 
+import hashlib
 import hmac
 import re
 from contextlib import asynccontextmanager
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Literal
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 from .config import Settings
 from .jobs import Jobs
+
+MAX_MEDIA_BYTES = 100 * 1024 * 1024
 
 
 class CreateRequest(BaseModel):
@@ -46,7 +51,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/health")
     async def health():
         return {
-            "status": "ok", "backend": f"runninghub-{settings.conversion_backend}", "version": "1.6.1",
+            "status": "ok", "backend": f"runninghub-{settings.conversion_backend}", "version": "1.7.0",
             "separator": "melband-roformer-fp32", "harmony": bool(settings.harmony_workflow_id),
             **({"auto_f0_adjust": False} if settings.conversion_backend == "seedvc"
                else {"index_rate": settings.index_rate}),
@@ -69,6 +74,41 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             return {**app.state.jobs.public(job), "reused": cached}
         except ValueError as error:
             raise HTTPException(400, str(error)) from None
+
+    @app.post("/v1/media-jobs", dependencies=[Depends(authorize)])
+    async def submit_media(
+        request: Request,
+        request_id: str = Query(min_length=1, max_length=200),
+        title: Literal["语音翻唱", "视频翻唱"] = "语音翻唱",
+        pitch: int | None = Query(default=None, ge=-12, le=12),
+    ):
+        jobs: Jobs = app.state.jobs
+        with NamedTemporaryFile(
+            dir=settings.data_dir, prefix="upload-", suffix=".part", delete=False
+        ) as output:
+            path = Path(output.name)
+            try:
+                digest = hashlib.sha256()
+                size = 0
+                async for chunk in request.stream():
+                    size += len(chunk)
+                    if size > MAX_MEDIA_BYTES:
+                        raise HTTPException(413, "语音或视频不能超过 100 MiB")
+                    digest.update(chunk)
+                    output.write(chunk)
+                output.close()
+                if not size:
+                    raise HTTPException(400, "语音或视频为空")
+                job, cached = jobs.create(
+                    f"media:{digest.hexdigest()}", 0, 60, pitch, request_id,
+                    upload=path, title=title,
+                )
+                return {**jobs.public(job), "reused": cached}
+            except ValueError as error:
+                raise HTTPException(400, str(error)) from None
+            finally:
+                output.close()
+                path.unlink(missing_ok=True)
 
     def find(job_id: str):
         if not re.fullmatch(r"[a-f0-9]{32}", job_id):

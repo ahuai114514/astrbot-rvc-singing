@@ -322,6 +322,19 @@ class Bilibili:
         raise ValueError("B 站音轨下载失败，请稍后再试或换一个视频")
 
 
+async def extract_audio(source: Path, target: Path) -> None:
+    try:
+        await command(
+            "ffmpeg", "-nostdin", "-loglevel", "error", "-y",
+            "-protocol_whitelist", "file",
+            "-format_whitelist", "wav,amr,mp3,flac,aac,ogg,mov,matroska,webm,avi,mpegts",
+            "-i", str(source), "-map", "0:a:0", "-t", "300",
+            "-ac", "2", "-ar", "44100", "-c:a", "flac", str(target),
+        )
+    except (RuntimeError, TimeoutError):
+        raise ValueError("无法提取音轨，请确认语音或视频可正常播放且有声音。") from None
+
+
 async def trim(source: Path, target: Path, start: int) -> tuple[int, float]:
     details = json.loads(
         await command(

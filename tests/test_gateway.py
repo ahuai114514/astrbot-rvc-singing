@@ -257,6 +257,7 @@ def test_render_resumes_separation_and_maps_stems_by_node(tmp_path, monkeypatch,
 def test_harmony_gain_calibration_restores_relative_volume():
     import array
     import math
+
     from gateway.media import harmony_gains
 
     lead = array.array("f", (0.2 * math.sin(i * 0.2) for i in range(16000)))
@@ -275,12 +276,14 @@ def test_harmony_gain_calibration_restores_relative_volume():
         harmony_gains(unrelated, lead, backing)
 
 
-def test_harmony_render_only_converts_lead_and_reuses_paid_tasks(tmp_path, monkeypatch):
+@pytest.mark.parametrize("requested_pitch", [0, -3, None])
+def test_harmony_render_only_converts_lead_and_reuses_paid_tasks(tmp_path, monkeypatch, requested_pitch):
     from gateway import jobs as module
 
     async def scenario():
         store = Jobs(settings(tmp_path))
-        job, _ = store.create("url", 60, 60, 0, "a")
+        job, _ = store.create("url", 60, 60, requested_pitch, "a")
+        expected_pitch = 4 if requested_pitch is None else requested_pitch
         job["harmony_workflow"] = "2122219257252630529"
         job["index_rate"] = 0.66
         folder = store.directory(job)
@@ -290,6 +293,7 @@ def test_harmony_render_only_converts_lead_and_reuses_paid_tasks(tmp_path, monke
             job["cloud"][kind] = {"state": "running", "task_id": "paid-" + kind}
         submitted = []
         downloads = []
+        detections = []
 
         async def wait(task):
             results = {
@@ -321,18 +325,35 @@ def test_harmony_render_only_converts_lead_and_reuses_paid_tasks(tmp_path, monke
         async def submit(kind, filename, pitch, **kwargs):
             submitted.append(kind)
             assert kind == "conversion" and filename == "uploaded-lead"
+            assert pitch == expected_pitch
+            assert store.get(job["id"])["pitch"] == expected_pitch
             assert kwargs == {"index_rate": 0.66, "conversion_backend": "rvc",
                               "conversion_workflow": "", "reference_file": ""}
             return "new-conversion"
 
+        async def detect(source, pitch_range):
+            assert source.read_bytes() == b"calibrated-lead"
+            assert tuple(pitch_range) == store.settings.pitch_range_hz
+            detections.append(source)
+            return expected_pitch
+
+        async def transpose(source, pitch):
+            assert pitch == expected_pitch
+            if pitch:
+                target = source.with_name(f"{source.stem}-transposed.flac")
+                target.write_bytes(source.read_bytes())
+                return target
+            return source
+
         async def combine(lead, backing, target):
             assert lead.read_bytes() == b"converted"
             assert backing.read_bytes() == b"calibrated-harmony"
+            assert backing.stem == ("harmony-transposed" if expected_pitch else "harmony")
             target.write_bytes(b"performance")
 
         async def mix(vocals, instrumental, target):
             assert vocals.name == "performance.flac"
-            assert instrumental.name == "instrumental.flac"
+            assert instrumental.stem == ("instrumental-transposed" if expected_pitch else "instrumental")
             target.write_bytes(b"mixed")
 
         async def encode(source, target):
@@ -344,16 +365,31 @@ def test_harmony_render_only_converts_lead_and_reuses_paid_tasks(tmp_path, monke
         monkeypatch.setattr(module, "restore_separation", restore)
         monkeypatch.setattr(module, "restore_harmony", restore_harmony)
         monkeypatch.setattr(module, "combine_vocals", combine)
+        monkeypatch.setattr(module, "detect_pitch_shift", detect)
+        monkeypatch.setattr(module, "transpose_stem", transpose)
         monkeypatch.setattr(module, "mix", mix)
         monkeypatch.setattr(module, "encode_vocals", encode)
         await store.render(job)
-        await store.render(job)
+        await store.render(store.get(job["id"]))
         assert submitted == ["conversion"]
+        assert len(detections) == (1 if requested_pitch is None else 0)
         assert job["usage_points"] == 3
         assert job["status"] == "success"
         await store.close()
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(("hz", "direction"), [(150, 1), (325, 0), (650, -1), (0, 0)])
+def test_pitch_detector_can_raise_lower_or_keep_key(hz, direction):
+    import array
+    import math
+
+    from gateway.media import _select_pitch_shift
+
+    samples = array.array("f", (0.4 * math.sin(2 * math.pi * hz * i / 8000) for i in range(16000)))
+    pitch = _select_pitch_shift(samples, (235.82, 500.33))
+    assert (pitch > 0) - (pitch < 0) == direction
 
 
 def test_plugin_options_without_loading_astrbot():
@@ -373,7 +409,7 @@ def test_plugin_options_without_loading_astrbot():
     ]
     scope = {"re": re}
     exec(compile(ast.Module(body=wanted, type_ignores=[]), str(path), "exec"), scope)
-    defaults = {"start": 60, "duration": 60, "pitch": 0, "kind": "mixed"}
+    defaults = {"start": 60, "duration": 60, "pitch": None, "kind": "mixed"}
     source, options = scope["parse_request"]("青衣 从40秒 降调2 纯人声", defaults)
     assert source == "青衣" and options == {
         "start": 40,
@@ -382,6 +418,8 @@ def test_plugin_options_without_loading_astrbot():
         "kind": "vocals",
     }
     assert scope["parse_request"]("青衣", defaults)[1]["kind"] == "mixed"
+    assert scope["parse_request"]("青衣", defaults)[1]["pitch"] is None
+    assert scope["parse_request"]("青衣 升调0", defaults)[1]["pitch"] == 0
     with pytest.raises(ValueError):
         scope["parse_request"]("青衣 时长999秒", defaults)
 
@@ -580,7 +618,8 @@ def test_plugin_has_no_quota_or_admin_path():
         and "cooldown" not in source
     )
     schema = json.loads(path.with_name("_conf_schema.json").read_text(encoding="utf-8"))
-    assert set(schema) == {"gateway_url", "gateway_token", "start", "pitch"}
+    assert set(schema) == {"gateway_url", "gateway_token", "start", "pitch", "auto_pitch"}
+    assert schema["auto_pitch"]["default"] is True
 
 
 def test_new_jobs_start_at_zero_and_convert_all_vocals(tmp_path):

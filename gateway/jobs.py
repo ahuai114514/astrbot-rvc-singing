@@ -13,8 +13,16 @@ from pathlib import Path
 from .cloud import Cloud, CloudError, CloudPending
 from .config import Settings
 from .media import (
-    Bilibili, combine_vocals, encode_vocals, mix, prepare_separation,
-    restore_harmony, restore_separation, trim,
+    Bilibili,
+    combine_vocals,
+    detect_pitch_shift,
+    encode_vocals,
+    mix,
+    prepare_separation,
+    restore_harmony,
+    restore_separation,
+    transpose_stem,
+    trim,
 )
 
 logger = logging.getLogger(__name__)
@@ -24,6 +32,7 @@ STAGES = {
     "download": "下载歌曲",
     "separation": "分离人声",
     "harmony": "分离主唱与和声",
+    "pitch": "分析主唱音域",
     "conversion": "转换角色音色",
     "mix": "合成音频",
     "done": "已完成",
@@ -31,11 +40,12 @@ STAGES = {
 
 
 def cache_key(
-    url: str, start: int, duration: int, pitch: int, model: str,
+    url: str, start: int, duration: int, pitch: int | None, model: str,
     separation: str = "2120474755580129281",
     harmony: str = "", index_rate: float = 1.0,
     conversion_backend: str = "rvc", conversion_workflow: str = "",
     reference_file: str = "",
+    pitch_range_hz: tuple[float, float] | None = None,
 ) -> str:
     values = [url, start, duration, pitch, model, f"rmvpe-{index_rate}-0.33-phrase60-300-v3"]
     if conversion_backend == "seedvc":
@@ -47,6 +57,10 @@ def cache_key(
         values.append(f"melband-fp32-low12-v1:{separation}")
     if harmony:
         values.append(f"karaoke5-calibrated-v1:{harmony}")
+    if pitch is None:
+        values.extend(["auto-pitch-v1", pitch_range_hz])
+    if pitch != 0:
+        values.append("transpose-stems-v1")
     return hashlib.sha256(json.dumps(values).encode()).hexdigest()[:32]
 
 
@@ -89,7 +103,7 @@ class Jobs:
         self.db.commit()
 
     def create(
-        self, url: str, start: int, duration: int, pitch: int, request_id: str
+        self, url: str, start: int, duration: int, pitch: int | None, request_id: str
     ) -> tuple[dict, bool]:
         self.cleanup()
         row = self.db.execute(
@@ -103,6 +117,7 @@ class Jobs:
             self.settings.harmony_workflow_id, self.settings.index_rate,
             self.settings.conversion_backend, self.settings.seed_workflow_id,
             self.settings.seed_reference_file,
+            self.settings.pitch_range_hz,
         )
         jobs = self.all()
         for job in reversed(jobs):
@@ -144,6 +159,8 @@ class Jobs:
             "reference_file": self.settings.seed_reference_file,
             "usage_points": 0,
         }
+        if pitch is None:
+            job["pitch_range_hz"] = self.settings.pitch_range_hz
         self.save(job)
         self.db.execute("INSERT INTO requests VALUES (?,?)", (request_id, job["id"]))
         self.db.commit()
@@ -358,6 +375,11 @@ class Jobs:
                 job["harmony_gains"] = gains
                 self.save(job)
             vocals = lead
+        if job["pitch"] is None:
+            job["stage"] = "pitch"
+            self.save(job)
+            job["pitch"] = await detect_pitch_shift(vocals, job["pitch_range_hz"])
+            self.save(job)
         converted = await self.cloud_step(job, "conversion", vocals)
         output = next(
             (
@@ -375,9 +397,11 @@ class Jobs:
         job["stage"] = "mix"
         self.save(job)
         if harmony:
+            harmony = await transpose_stem(harmony, job["pitch"])
             performance = directory / "performance.flac"
             await combine_vocals(converted_file, harmony, performance)
             converted_file = performance
+        instrumental = await transpose_stem(instrumental, job["pitch"])
         await mix(converted_file, instrumental, directory / "mixed.mp3")
         await encode_vocals(converted_file, directory / "vocals.mp3")
         (directory / "cookies.txt").unlink(missing_ok=True)

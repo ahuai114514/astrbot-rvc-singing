@@ -24,6 +24,7 @@ class Settings:
     conversion_backend: str = "rvc"
     seed_workflow_id: str = ""
     seed_reference_file: str = ""
+    pitch_range_hz: tuple[float, float] = (235.82, 500.33)
 
     @classmethod
     def from_env(cls) -> Settings:
@@ -39,11 +40,18 @@ class Settings:
             conversion_backend=os.environ.get("SINGING_CONVERSION_BACKEND", "rvc"),
             seed_workflow_id=os.environ.get("SEEDVC_WORKFLOW_ID", ""),
             seed_reference_file=os.environ.get("SEEDVC_REFERENCE_FILE", ""),
+            pitch_range_hz=(
+                float(os.environ.get("SINGING_PITCH_FLOOR_HZ", "235.82")),
+                float(os.environ.get("SINGING_PITCH_CEILING_HZ", "500.33")),
+            ),
         )
         if len(settings.token) < 24:
             raise ValueError("网关令牌至少需要 24 位")
         if settings.conversion_backend not in {"rvc", "seedvc"}:
             raise ValueError("音色转换后端配置无效")
+        floor, ceiling = settings.pitch_range_hz
+        if not 0 < floor < ceiling < float("inf"):
+            raise ValueError("角色音域配置无效")
         if settings.conversion_backend == "seedvc" and not (
             settings.seed_workflow_id and settings.seed_reference_file
         ):

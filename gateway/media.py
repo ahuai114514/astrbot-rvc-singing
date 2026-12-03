@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-import asyncio
 import array
+import asyncio
 import html
 import http.cookiejar
 import json
@@ -12,6 +12,8 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 import httpx
+import numpy as np
+import parselmouth
 
 BV_PATTERN = re.compile(r"BV[0-9A-Za-z]{10}")
 HEADERS = {
@@ -455,7 +457,7 @@ async def _separation_audio(source: Path, target: Path, filters: str, codec: str
         partial.unlink(missing_ok=True)
 
 
-async def _harmony_pcm(path: Path) -> array.array:
+async def _mono_pcm(path: Path) -> array.array:
     proc = await asyncio.create_subprocess_exec(
         "ffmpeg", "-nostdin", "-v", "error", "-i", str(path),
         "-ac", "1", "-ar", "8000", "-f", "f32le", "pipe:1",
@@ -468,12 +470,41 @@ async def _harmony_pcm(path: Path) -> array.array:
         await proc.communicate()
         raise
     if proc.returncode:
-        raise ValueError("和声音轨读取失败")
+        raise ValueError("音轨读取失败")
     samples = array.array("f")
     samples.frombytes(data)
     if not samples or not all(math.isfinite(x) for x in samples):
-        raise ValueError("和声音轨无效")
+        raise ValueError("音轨无效")
     return samples
+
+
+async def detect_pitch_shift(source: Path, pitch_range_hz: tuple[float, float]) -> int:
+    samples = await _mono_pcm(source)
+    return await asyncio.to_thread(_select_pitch_shift, samples, pitch_range_hz)
+
+
+def _select_pitch_shift(samples: array.array, pitch_range_hz: tuple[float, float]) -> int:
+    if len(samples) < 4000:
+        return 0
+    pitch = parselmouth.Sound(np.asarray(samples), sampling_frequency=8000).to_pitch_ac(
+        time_step=0.01, pitch_floor=65, pitch_ceiling=1100,
+    )
+    frames = pitch.selected_array
+    voiced = frames["frequency"][(frames["frequency"] > 0) & (frames["strength"] >= 0.8)]
+    if len(voiced) < max(50, pitch.n_frames * 0.05):
+        return 0
+
+    notes = 12 * np.log2(voiced)
+    # Limit the effect of stray estimates and prefer the original key for minor range mismatches.
+    notes = np.clip(notes, *np.percentile(notes, [5, 95]))
+    low, high = 12 * np.log2(pitch_range_hz)
+
+    def cost(shift: int) -> tuple[float, int]:
+        shifted = notes + shift
+        outside = shifted - np.clip(shifted, low, high)
+        return float(np.mean(outside**2)) + 0.05 * abs(shift), abs(shift)
+
+    return min(range(-12, 13), key=cost)
 
 
 def harmony_gains(reference: array.array, lead: array.array, backing: array.array) -> dict:
@@ -517,7 +548,7 @@ async def restore_harmony(
     reference: Path, lead_raw: Path, backing_raw: Path, lead: Path, backing: Path,
 ) -> dict:
     ref_pcm, lead_pcm, backing_pcm = await asyncio.gather(
-        _harmony_pcm(reference), _harmony_pcm(lead_raw), _harmony_pcm(backing_raw),
+        _mono_pcm(reference), _mono_pcm(lead_raw), _mono_pcm(backing_raw),
     )
     gains = harmony_gains(ref_pcm, lead_pcm, backing_pcm)
     for source, target, gain in (
@@ -541,6 +572,18 @@ async def combine_vocals(lead: Path, backing: Path, target: Path):
         partial.replace(target)
     finally:
         partial.unlink(missing_ok=True)
+
+
+async def transpose_stem(source: Path, semitones: int) -> Path:
+    if not semitones:
+        return source
+    target = source.with_name(f"{source.stem}-pitch{semitones:+d}.flac")
+    if not target.is_file():
+        ratio = 2 ** (semitones / 12)
+        await _separation_audio(
+            source, target, f"rubberband=pitch={ratio}:channels=together", "flac",
+        )
+    return target
 
 
 async def mix(vocals: Path, instrumental: Path, target: Path):

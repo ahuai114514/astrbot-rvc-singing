@@ -21,7 +21,8 @@ HELP = (
     "/点歌 歌名：搜索后120秒内回复序号选歌，回复0退出\n"
     "/点歌 B站链接：直接生成，默认带伴奏\n"
     "默认从头唱，满60秒后寻找静音句尾，最长300秒\n"
-    "末尾可加：纯人声、从60秒、升调2 或 降调2\n"
+    "默认按角色音域选调，末尾可加 升调2、降调2 或 升调0 手动指定\n"
+    "也可在末尾加 纯人声 或 从60秒\n"
     "可以连续点歌，歌曲会依次生成\n"
     "/唱歌进度：查看你在当前会话的全部任务\n"
     "/纯人声、/带伴奏：生成成功后10分钟内获取对应版本\n"
@@ -45,7 +46,8 @@ def parse_request(text: str, defaults: dict) -> tuple[str, dict]:
         elif token in {"纯人声", "带伴奏"}:
             options["kind"] = "vocals" if token == "纯人声" else "mixed"
         text = text[: match.start()].strip()
-    if not 0 <= options["start"] <= 3600 or not -12 <= options["pitch"] <= 12:
+    pitch = options["pitch"]
+    if not 0 <= options["start"] <= 3600 or (pitch is not None and not -12 <= pitch <= 12):
         raise ValueError("开始时间须为 0～3600 秒，升降调不超过 12 半音")
     if re.search(r"时长\s*\d+\s*秒", text):
         raise ValueError("演唱按60～300秒自动寻找静音句尾，无需指定时长")
@@ -53,7 +55,7 @@ def parse_request(text: str, defaults: dict) -> tuple[str, dict]:
     return text, options
 
 
-@register("astrbot_plugin_rvc_singing", "ahuai", "角色音色翻唱，支持B站点歌", "1.2.5")
+@register("astrbot_plugin_rvc_singing", "ahuai", "角色音色翻唱，支持B站点歌", "1.3.0")
 class RVCSinging(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
         super().__init__(context)
@@ -97,7 +99,7 @@ class RVCSinging(Star):
         return {
             "start": int(self.config.get("start", 0)),
             "duration": 60,
-            "pitch": int(self.config.get("pitch", 0)),
+            "pitch": None if self.config.get("auto_pitch", True) else int(self.config.get("pitch", 0)),
             "kind": "mixed",
         }
 
@@ -322,9 +324,9 @@ class RVCSinging(Star):
     @filter.command("搜歌")
     async def search_command(self, event: AstrMessageEvent):
         try:
-            keyword = self.argument(event, "搜歌")
+            keyword, options = parse_request(self.argument(event, "搜歌"), self.defaults())
             yield event.plain_result(
-                await self.search(event, keyword, self.defaults())
+                await self.search(event, keyword, options)
                 if keyword
                 else "用法：/搜歌 歌名"
             )
@@ -485,7 +487,7 @@ class RVCSinging(Star):
         """用角色音色唱歌。用户要求唱歌时调用，支持B站链接或歌名；默认带伴奏。歌名先返回版本列表，再让用户选，不能擅自重复调用。
 
         Args:
-            song(string): 歌名、B站链接或BV号。
+            song(string): 歌名、B站链接或BV号。默认自动选调，手动指定时在末尾加升调或降调半音数（例如升调2）。
             start(int, optional): 截取起点，未指定时使用插件配置，默认从头；满60秒后自动找句尾，最长300秒。
             vocals_only(bool): 用户明确要求纯人声时为true，默认false。
         """

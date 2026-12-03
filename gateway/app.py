@@ -17,7 +17,7 @@ class CreateRequest(BaseModel):
     source: str = Field(min_length=3, max_length=2000)
     start: int = Field(default=0, ge=0, le=3600)
     duration: int = Field(default=60, ge=60, le=60)
-    pitch: int = Field(default=0, ge=-12, le=12)
+    pitch: int | None = Field(default=0, ge=-12, le=12)
     request_id: str = Field(min_length=1, max_length=200)
 
 
@@ -46,7 +46,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/health")
     async def health():
         return {
-            "status": "ok", "backend": f"runninghub-{settings.conversion_backend}", "version": "1.5.0",
+            "status": "ok", "backend": f"runninghub-{settings.conversion_backend}", "version": "1.6.0",
             "separator": "melband-roformer-fp32", "harmony": bool(settings.harmony_workflow_id),
             **({"auto_f0_adjust": False} if settings.conversion_backend == "seedvc"
                else {"index_rate": settings.index_rate}),

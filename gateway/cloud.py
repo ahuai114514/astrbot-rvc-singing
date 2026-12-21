@@ -157,18 +157,29 @@ class Cloud:
     async def download(self, url: str, path: Path):
         temporary = path.with_suffix(path.suffix + ".part")
         try:
-            async with self.client.stream("GET", url, timeout=240) as response:
-                response.raise_for_status()
-                size = 0
-                with temporary.open("wb") as stream:
-                    async for chunk in response.aiter_bytes():
-                        size += len(chunk)
-                        if size > 100 * 1024 * 1024:
-                            raise CloudError("云端音频超出大小限制")
-                        stream.write(chunk)
-            if size < 128:
-                raise CloudError("云端返回了空音频")
-            temporary.replace(path)
+            for attempt in range(3):
+                try:
+                    async with self.client.stream("GET", url, timeout=240) as response:
+                        response.raise_for_status()
+                        size = 0
+                        with temporary.open("wb") as stream:
+                            async for chunk in response.aiter_bytes():
+                                size += len(chunk)
+                                if size > 100 * 1024 * 1024:
+                                    raise CloudError("云端音频超出大小限制")
+                                stream.write(chunk)
+                    if size < 128:
+                        raise CloudError("云端返回了空音频")
+                    temporary.replace(path)
+                    return
+                except (httpx.TransportError, httpx.HTTPStatusError) as error:
+                    temporary.unlink(missing_ok=True)
+                    retryable = isinstance(error, httpx.TransportError) or (
+                        error.response.status_code >= 500
+                    )
+                    if not retryable or attempt == 2:
+                        raise
+                    await asyncio.sleep(2**attempt)
         finally:
             temporary.unlink(missing_ok=True)
 
